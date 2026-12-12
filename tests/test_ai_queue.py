@@ -12,7 +12,7 @@ if not os.environ.get("HOME", "").startswith(tempfile.gettempdir()):
     os.environ["HOME"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from technews import agents, ai, config, storage  # noqa: E402
+from technews import agents, ai, config, sandbox, storage  # noqa: E402
 
 
 class ResolveAgent(unittest.TestCase):
@@ -25,9 +25,11 @@ class ResolveAgent(unittest.TestCase):
         r = self.resolve({}, omarchy="codex", installed=("codex", "claude"))
         self.assertEqual((r.agent_id, r.source), ("codex", "omarchy"))
 
-    def test_gemini_alias(self):
-        r = self.resolve({}, omarchy="agy", installed=("gemini",))
-        self.assertEqual(r.agent_id, "gemini")
+    def test_gemini_is_not_run(self):
+        r = self.resolve({}, omarchy="agy", installed=("ollama",))
+        self.assertEqual((r.agent_id, r.source), ("ollama", "fallback"))
+        self.assertIn("not supported", r.note)
+        self.assertNotIn("gemini", agents.AGENTS_BY_ID)
 
     def test_manual_override_wins(self):
         r = self.resolve({"selection_mode": "manual", "manual_agent": "claude"},
@@ -44,17 +46,89 @@ class ResolveAgent(unittest.TestCase):
         self.assertEqual(r.agent_id, "")
 
     def test_default_agent_called_without_arguments(self):
-        with mock.patch.object(agents, "which", return_value="/usr/bin/omarchy-default-agent"), \
+        with mock.patch.object(agents, "_omarchy_tool", return_value="/usr/bin/omarchy-default-agent"), \
              mock.patch.object(agents.subprocess, "run") as run:
             run.return_value = mock.Mock(returncode=0, stdout="claude\n")
             self.assertEqual(agents.get_omarchy_default(), "claude")
             self.assertEqual(run.call_args.args[0], ["/usr/bin/omarchy-default-agent"])
 
     def test_default_agent_output_is_validated(self):
-        with mock.patch.object(agents, "which", return_value="/x"), \
+        with mock.patch.object(agents, "_omarchy_tool", return_value="/x"), \
              mock.patch.object(agents.subprocess, "run") as run:
             run.return_value = mock.Mock(returncode=0, stdout="rm -rf /; <b>\n")
             self.assertEqual(agents.get_omarchy_default(), "")
+
+
+class Isolation(unittest.TestCase):
+    """Feed text is untrusted: agents must get no tools and run in the jail."""
+
+    def test_claude_has_no_tools_mcp_or_user_settings(self):
+        with mock.patch.object(agents, "account_home", return_value=None):
+            argv, rw, env = agents.claude_invocation("/usr/bin/claude")
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertNotIn("--mcp-config", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertEqual({p.name for p in rw}, {".claude", ".claude.json"})
+
+    def test_claude_uses_active_account_home(self):
+        home = Path(tempfile.mkdtemp())
+        with mock.patch.object(agents, "account_home", return_value=home):
+            _argv, rw, env = agents.claude_invocation("/usr/bin/claude")
+        self.assertEqual((rw, env), ([home], {"CLAUDE_CONFIG_DIR": str(home)}))
+
+    def test_codex_tools_off_and_read_only_sandbox(self):
+        with mock.patch.object(agents, "account_home", return_value=None):
+            argv, rw, env = agents.codex_invocation("/usr/bin/codex")
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        for flag in ("--ignore-user-config", "--ignore-rules", "--ephemeral"):
+            self.assertIn(flag, argv)
+        disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
+        self.assertTrue({"shell_tool", "apps", "plugins", "browser_use", "computer_use"} <= disabled)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+        self.assertNotIn("--approve-for-me", argv)
+
+    def test_opencode_private_server_and_deny_all_agent(self):
+        argv, _rw, _ro = agents.opencode_invocation("/usr/bin/opencode", "p")
+        # Without --standalone the CLI uses the shared background server
+        # outside the jail, where its tools would run unconfined.
+        self.assertIn("--standalone", argv)
+        self.assertEqual(argv[argv.index("--agent") + 1], "technews")
+        self.assertNotIn("--auto", argv)
+        cfg = agents.OPENCODE_CONFIG
+        self.assertEqual(cfg["permission"], {"*": "deny"})
+        self.assertEqual(cfg["agent"]["technews"]["permission"], {"*": "deny"})
+
+    def test_jail_hides_home_and_clears_environment(self):
+        with mock.patch.object(sandbox, "bwrap_path", return_value="/usr/bin/bwrap"):
+            cmd = sandbox.build_command(["/usr/bin/claude", "-p"], "/tmp/w",
+                                        rw_paths=[sandbox.HOME / ".claude"])
+        joined = " ".join(cmd)
+        self.assertIn(f"--tmpfs {sandbox.HOME}", joined)
+        self.assertIn("--tmpfs /run", joined)
+        self.assertIn("--clearenv", cmd)
+        self.assertIn("--unshare-all", cmd)
+        self.assertIn("--die-with-parent", cmd)
+        self.assertIn("--new-session", cmd)
+        self.assertEqual(cmd[cmd.index("--") + 1:], ["/usr/bin/claude", "-p"])
+        env_keys = {cmd[i + 1] for i, a in enumerate(cmd) if a == "--setenv"}
+        self.assertFalse(env_keys & {"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY"})
+
+    def test_cli_agents_fail_closed_without_bwrap(self):
+        with mock.patch.object(sandbox, "bwrap_path", return_value=None), \
+             mock.patch.object(agents, "binary_for", return_value="/usr/bin/claude"):
+            self.assertFalse(agents.is_installed("claude"))
+            self.assertTrue(agents.is_installed("ollama"))
+            with self.assertRaises(agents.AgentError):
+                agents.run_agent("claude", "x", config.normalize_ai({}))
+
+    def test_binary_resolution_ignores_path_wrappers(self):
+        trap = Path(tempfile.mkdtemp())
+        (trap / "opencode").write_text("#!/bin/sh\necho wrong tool\n")
+        (trap / "opencode").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{trap}:/usr/bin"}):
+            found = sandbox.resolve_binary(("/nonexistent/opencode",))
+        self.assertIsNone(found)
 
 
 class ParseSummaries(unittest.TestCase):

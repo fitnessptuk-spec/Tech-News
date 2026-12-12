@@ -143,7 +143,7 @@ class SettingsWindow(Gtk.Window):
             name = label(row["name"], "option-title")
             name.set_hexpand(True)
             line.append(name)
-            status = {"installed": ("Installed", "badge-ok"), "running": ("Local · running", "badge-ok"),
+            status = {"installed": ("Installed · sandboxed", "badge-ok"), "running": ("Local · running", "badge-ok"),
                       "stopped": ("Local · server stopped", "badge-off")}[row["status"]]
             line.append(label(status[0], status[1]))
             click = Gtk.GestureClick()
@@ -152,11 +152,15 @@ class SettingsWindow(Gtk.Window):
             self.agent_list.append(line)
             self.agent_buttons[row["id"]] = button
             button.set_active(row["id"] == self.ai["manual_agent"])
-        missing = [r["name"] for r in detected_rows if not r["installed"]]
+        missing = [r["name"] for r in detected_rows if r["status"] == "missing"]
+        unsandboxed = [r["name"] for r in detected_rows if r["status"] == "no-sandbox"]
         if not available:
             self.agent_list.append(label("No supported agents are installed.", "note"))
         if missing:
             self.agent_list.append(label("Not installed: " + ", ".join(missing), "note", wrap=True))
+        if unsandboxed:
+            self.agent_list.append(label("Disabled until bubblewrap is installed (sudo pacman -S bubblewrap): "
+                                         + ", ".join(unsandboxed), "note", wrap=True))
         if self.agent_buttons and not any(b.get_active() for b in self.agent_buttons.values()):
             preferred = mapped if mapped in self.agent_buttons else next(iter(self.agent_buttons))
             self.agent_buttons[preferred].set_active(True)
@@ -460,7 +464,7 @@ class TechNews(Gtk.Application):
     def refresh_worker(self):
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "technews.fetcher"],
+                [sys.executable, "-B", "-m", "technews.fetcher"],
                 cwd=str(PACKAGE_ROOT), capture_output=True, text=True, timeout=1800
             )
             message = "Updated" if result.returncode == 0 else "Some feeds could not be fetched"
