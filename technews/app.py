@@ -158,6 +158,8 @@ class SettingsWindow(Gtk.Window):
             self.agent_list.append(label("No supported agents are installed.", "note"))
         if missing:
             self.agent_list.append(label("Not installed: " + ", ".join(missing), "note", wrap=True))
+        self.agent_list.append(label("Not supported, no enforceable tool isolation: OpenCode, Gemini CLI",
+                                     "note", wrap=True))
         if unsandboxed:
             self.agent_list.append(label("Disabled until bubblewrap is installed (sudo pacman -S bubblewrap): "
                                          + ", ".join(unsandboxed), "note", wrap=True))

@@ -8,7 +8,9 @@ which is enforced by the kernel rather than by the agent:
   * home is an empty tmpfs: only the agent's own state/auth directories and
     its binary are mounted back in, so ~/.ssh, documents, browser profiles,
     other agents' credentials and the Tech News database are not visible;
-  * /usr and /etc are read-only (programs, TLS roots, DNS);
+  * /usr is read-only; from /etc only an allowlist (TLS roots, DNS, users,
+    time zone, dynamic loader) is mounted, so system-wide agent policy such
+    as /etc/opencode, /etc/claude-code or /etc/codex never reaches the jail;
   * /tmp and /run are private and empty (no session sockets: no D-Bus,
     Wayland, ssh-agent or gpg-agent), apart from the DNS stub's resolv.conf;
   * the environment is cleared and rebuilt from an allowlist;
@@ -22,6 +24,17 @@ from pathlib import Path
 
 HOME = Path.home()
 JAIL_WORKDIR = "/work"
+
+# The only parts of /etc an agent CLI needs. Everything else in /etc, notably
+# managed/system agent configuration that would outrank our per-task settings,
+# stays outside the jail. Symlinks (resolv.conf, localtime) are bound as their
+# targets' content.
+ETC_ALLOWLIST = (
+    "/etc/ssl", "/etc/ca-certificates", "/etc/pki",
+    "/etc/resolv.conf", "/etc/hosts", "/etc/host.conf", "/etc/gai.conf",
+    "/etc/nsswitch.conf", "/etc/passwd", "/etc/group",
+    "/etc/localtime", "/etc/ld.so.cache", "/etc/os-release",
+)
 
 
 def bwrap_path():
@@ -54,16 +67,14 @@ def build_command(argv, workdir, rw_paths=(), ro_paths=(), env=None):
         "--symlink", "usr/bin", "/sbin",
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib", "/lib64",
-        "--ro-bind", "/etc", "/etc",
         "--proc", "/proc",
         "--dev", "/dev",
         "--tmpfs", "/tmp",
         "--tmpfs", "/run",
         "--tmpfs", str(HOME),
     ]
-    resolve_dir = Path("/run/systemd/resolve")
-    if resolve_dir.is_dir():
-        args += ["--ro-bind", str(resolve_dir), str(resolve_dir)]
+    for path in ETC_ALLOWLIST:
+        args += ["--ro-bind-try", path, path]
 
     binary = Path(argv[0])
     if not _under_usr(binary):

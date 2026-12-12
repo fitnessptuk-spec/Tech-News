@@ -14,15 +14,17 @@ instruction is not relied on to keep an agent away from local files. Every CLI
 agent gets two independent layers:
 
   1. its own tool switches, so the model is offered no tools (Claude Code:
-     `--tools ""` and no MCP; OpenCode: a dedicated agent whose permissions
-     deny everything; Codex: tools/apps/plugins disabled plus Codex's
-     read-only sandbox, which also blocks writes and network for commands);
+     `--tools ""`, no MCP, no user settings; Codex: tools/apps/plugins
+     disabled plus Codex's read-only sandbox, which also blocks writes and
+     network for commands);
   2. a bubblewrap jail (sandbox.py), enforced by the kernel: an empty home
      with only that agent's own state mounted, no session sockets, a cleared
      environment. Without bubblewrap, CLI agents are not used at all.
 
-An agent is only supported when both layers have been verified for it.
-Gemini CLI is therefore not supported (see README).
+An agent is only supported when its CLI can enforce inference-only use from
+the command line, whatever the host configuration says, and both layers have
+been verified. OpenCode and Gemini CLI do not meet that (see README) and are
+never run; those Omarchy defaults fall back to Ollama.
 """
 import json
 import os
@@ -59,15 +61,14 @@ AGENTS = (
            "~/.local/share/mise/installs/claude-code/latest/claude",
            "~/.local/bin/claude", "~/.claude/local/claude"),
           omarchy_ids=("claude",)),
-    Agent("opencode", "OpenCode",
-          ("/usr/bin/opencode", "/usr/local/bin/opencode", "~/.opencode/bin/opencode"),
-          omarchy_ids=("opencode",)),
     Agent("ollama", "Ollama", ("/usr/bin/ollama", "/usr/local/bin/ollama"), local=True),
 )
 AGENTS_BY_ID = {a.id: a for a in AGENTS}
 
-# Omarchy agents Tech News deliberately does not run (no verified tool isolation).
+# Omarchy agents Tech News deliberately does not run (no enforceable tool isolation).
 UNSUPPORTED_NOTES = {
+    "opencode": "OpenCode is not supported: it has no inference-only mode, and host or "
+                "system configuration can outrank the per-task tool denial",
     "agy": "Gemini/Antigravity is not supported: its tool isolation could not be verified",
     "gemini": "Gemini CLI is not supported: its tool isolation could not be verified",
 }
@@ -78,22 +79,6 @@ CODEX_DISABLED_FEATURES = (
     "image_generation", "view_image", "hooks", "tool_suggest", "sleep_tool",
 )
 
-# OpenCode project config written into the per-task directory: a dedicated
-# primary agent whose permissions deny every tool, and no sharing or MCP.
-OPENCODE_CONFIG = {
-    "$schema": "https://opencode.ai/config.json",
-    "autoupdate": False,
-    "share": "disabled",
-    "mcp": {},
-    "permission": {"*": "deny"},
-    "agent": {
-        "technews": {
-            "description": "Tech News digest: text in, JSON out, no tools",
-            "mode": "primary",
-            "permission": {"*": "deny"},
-        }
-    },
-}
 
 
 def agent_name(agent_id):
@@ -316,12 +301,6 @@ def codex_invocation(binary):
     return argv, [home], {"CODEX_HOME": str(home)}
 
 
-def opencode_invocation(binary, prompt):
-    argv = [binary, "run", "--standalone", "--archived", "--agent", "technews",
-            "--title", "Tech News digest", prompt]
-    rw = [HOME / ".local/share/opencode", HOME / ".local/state/opencode", HOME / ".cache/opencode"]
-    ro = [HOME / ".config/opencode"]
-    return argv, rw, ro
 
 
 def run_agent(agent_id, prompt, ai):
@@ -345,8 +324,4 @@ def run_agent(agent_id, prompt, ai):
             _jailed(argv, prompt, timeout, workdir, rw=rw, env=env)
             out = Path(workdir) / "last.txt"
             return out.read_text()[:500_000] if out.exists() else ""
-        if agent_id == "opencode":
-            (Path(workdir) / "opencode.json").write_text(json.dumps(OPENCODE_CONFIG))
-            argv, rw, ro = opencode_invocation(binary, prompt)
-            return _jailed(argv, prompt, timeout, workdir, rw=rw, ro=ro, stdin_prompt=False)
     raise AgentError(f"unsupported agent {agent_id}")

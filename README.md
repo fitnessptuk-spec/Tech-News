@@ -6,7 +6,7 @@ optional AI digests produced by the coding agent you already use.
 Tech News pulls curated RSS feeds every 30 minutes, keeps everything in a local SQLite
 database, and shows it in a native GTK4 window you can open from the Omarchy bar. When AI is
 enabled, new articles are batched by topic and summarized by your **Omarchy default agent**
-(Claude Code, OpenAI Codex, OpenCode), by an agent you pick yourself, or by a
+(Claude Code or OpenAI Codex), by an agent you pick yourself, or by a
 local Ollama model.
 
 ![Tech News main window](screenshots/tech-news.png)
@@ -76,7 +76,7 @@ local Ollama model.
                    │  Unavailable    ─▶ Ollama fallback           │
                    └────────────┬─────────────────────────────────┘
                                 ▼
-        bubblewrap jail ─▶ claude / codex / opencode  (no tools)   ·   ollama (HTTP)
+          bubblewrap jail ─▶ claude / codex  (no tools)   ·   ollama (HTTP)
                                 ▼
                       JSON summaries → SQLite → GTK window
 ```
@@ -98,7 +98,6 @@ local Ollama model.
   |--------------|-----------------------------------------------------|
   | Claude Code  | `omarchy default agent claude`, then sign in        |
   | OpenAI Codex | `omarchy default agent codex`, then `codex login`   |
-  | OpenCode     | `omarchy default agent opencode`                    |
   | Ollama       | `sudo pacman -S ollama`, `ollama pull qwen2.5:3b`   |
 
 `feedparser` is installed automatically into a private virtual environment.
@@ -166,11 +165,11 @@ Codex; no restart is needed.
 |--------------------|-----------------|
 | `claude`           | Claude Code     |
 | `codex`            | OpenAI Codex    |
-| `opencode`         | OpenCode        |
 | anything else      | Ollama fallback |
 
-Gemini CLI / Antigravity (`agy`) is not supported: Tech News only runs agents whose tool
-isolation it has verified (see [Agent isolation](#agent-isolation)), and falls back to Ollama.
+OpenCode and Gemini CLI / Antigravity (`agy`) are not supported: Tech News only runs agents
+that can be forced into inference-only use from the command line (see
+[Agent isolation](#agent-isolation)). With those defaults it falls back to Ollama.
 
 ### Manual selection
 
@@ -205,7 +204,6 @@ agent CLI is confined by two independent layers, both enforced outside the model
 |-------------|----------------------------------------------------------------------------------|
 | Claude Code | `claude -p --tools "" --strict-mcp-config --setting-sources project --disable-slash-commands --no-session-persistence`: no built-in tools, no MCP servers, no user hooks or plugins |
 | Codex       | `codex exec --sandbox read-only --ignore-user-config --ignore-rules --ephemeral` with `shell_tool`, apps, plugins, browser, computer use and image tools disabled and web search off; any command that still runs is confined by Codex's read-only sandbox (no writes, no network) |
-| OpenCode    | `opencode run --standalone --agent technews` with a task-local `opencode.json` whose `technews` agent denies every permission (`"*": "deny"`). `--standalone` matters: without it the CLI hands the session to the shared background server, outside the jail |
 | Ollama      | HTTP `POST /api/generate` with `format: json`; no tools exist                    |
 
 **2. A bubblewrap jail, enforced by the kernel** (`technews/sandbox.py`)
@@ -213,14 +211,24 @@ agent CLI is confined by two independent layers, both enforced outside the model
 - Your home directory is an empty tmpfs. Only the agent's own state/sign-in directory and its
   binary are mounted back (e.g. `~/.claude` for Claude Code); `~/.ssh`, documents, browser
   profiles, other agents' credentials and the Tech News database are not visible.
-- `/usr` and `/etc` are read-only; `/tmp` and `/run` are private and empty, so there are no
-  session sockets (D-Bus, Wayland, ssh-agent, gpg-agent).
+- `/usr` is read-only. From `/etc` only an allowlist is mounted (TLS roots, DNS, users, time
+  zone, dynamic loader), so system-wide agent policy such as `/etc/claude-code` or
+  `/etc/codex` can never override Tech News' settings inside the jail.
+- `/tmp` and `/run` are private and empty, so there are no session sockets (D-Bus, Wayland,
+  ssh-agent, gpg-agent).
 - The environment is cleared and rebuilt from an allowlist; the agent works in an empty
   per-task directory and is killed with its parent.
 - Network stays available, since the agent must reach its provider.
 - Agent binaries are taken from fixed install locations (`/usr/bin/…`, mise), never from
   `PATH`, where a wrapper could run a different program.
 - **Fail closed:** without bubblewrap, agent CLIs are not used at all (only Ollama).
+
+**Why OpenCode and Gemini CLI are not supported.** OpenCode has no inference-only mode, and
+its configuration cannot be fully pinned per task: system config (`/etc/opencode`) and a
+remote Console workspace policy outrank project config, built-in plugins cannot be removed,
+and the docs do not guarantee that a lower-level `deny` survives a higher-level `allow`.
+A per-task deny rule is therefore not a guarantee, so Tech News does not run OpenCode at all.
+Gemini CLI could not be verified on the reference system. Both fall back to Ollama.
 
 Residual risk: inside the jail an agent can still read its *own* sign-in files. Reaching them
 would need both its tool switches to fail and, for Codex, its sandbox too.
@@ -274,7 +282,7 @@ File: `~/.config/tech-news/config.json`. The settings window edits it for you.
 | `max_articles`            | `500`              | Articles kept in the database                        |
 | `ai.enabled`              | `false`            | Turn AI digests on or off                            |
 | `ai.selection_mode`       | `follow_omarchy`   | `follow_omarchy` or `manual`                         |
-| `ai.manual_agent`         | `""`               | `claude`, `codex`, `opencode` or `ollama`            |
+| `ai.manual_agent`         | `""`               | `claude`, `codex` or `ollama`                        |
 | `ai.fallback_to_ollama`   | `true`             | Use Ollama when the chosen agent is unavailable      |
 | `ai.ollama_model`         | `qwen2.5:3b`       | Ollama model (must be pulled first)                  |
 | `ai.batch_size`           | `12`               | Articles per agent task (1–40)                       |
@@ -367,7 +375,7 @@ omarchy agent look plugin .
 - Articles, summaries and settings are stored locally only.
 - No API keys are stored by Tech News; agents use their own sign-in.
 - With AI enabled, article titles and excerpts are sent to the selected agent. Cloud agents
-  (Claude Code, Codex, OpenCode) forward them to their provider; Ollama stays on your machine.
+  (Claude Code, Codex) forward them to their provider; Ollama stays on your machine.
 - Feed content is untrusted. Agent CLIs get no tools and run in a bubblewrap jail (see
   [Agent isolation](#agent-isolation)); agent output is parsed as JSON, stripped of markup and
   size-limited before it is stored.

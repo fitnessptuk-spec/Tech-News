@@ -88,16 +88,33 @@ class Isolation(unittest.TestCase):
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertNotIn("--approve-for-me", argv)
 
-    def test_opencode_private_server_and_deny_all_agent(self):
-        argv, _rw, _ro = agents.opencode_invocation("/usr/bin/opencode", "p")
-        # Without --standalone the CLI uses the shared background server
-        # outside the jail, where its tools would run unconfined.
-        self.assertIn("--standalone", argv)
-        self.assertEqual(argv[argv.index("--agent") + 1], "technews")
-        self.assertNotIn("--auto", argv)
-        cfg = agents.OPENCODE_CONFIG
-        self.assertEqual(cfg["permission"], {"*": "deny"})
-        self.assertEqual(cfg["agent"]["technews"]["permission"], {"*": "deny"})
+    def test_opencode_and_gemini_are_never_run(self):
+        self.assertNotIn("opencode", agents.AGENTS_BY_ID)
+        self.assertNotIn("gemini", agents.AGENTS_BY_ID)
+        self.assertFalse(agents.is_installed("opencode"))
+        with self.assertRaises(agents.AgentError):
+            agents.run_agent("opencode", "x", config.normalize_ai({}))
+
+    def test_opencode_default_and_manual_fall_back(self):
+        with mock.patch.object(agents, "get_omarchy_default", return_value="opencode"), \
+             mock.patch.object(agents, "is_installed", side_effect=lambda a: a == "ollama"):
+            r = agents.resolve_agent(config.normalize_ai({}))
+            self.assertEqual((r.agent_id, r.source), ("ollama", "fallback"))
+            self.assertIn("OpenCode is not supported", r.note)
+            r = agents.resolve_agent(config.normalize_ai({"selection_mode": "manual",
+                                                          "manual_agent": "opencode"}))
+            self.assertEqual(r.agent_id, "ollama")
+
+    def test_jail_mounts_only_an_etc_allowlist(self):
+        with mock.patch.object(sandbox, "bwrap_path", return_value="/usr/bin/bwrap"):
+            cmd = sandbox.build_command(["/usr/bin/codex"], "/tmp/w")
+        etc_sources = [cmd[i + 1] for i, a in enumerate(cmd)
+                       if a in ("--bind", "--ro-bind", "--ro-bind-try") and cmd[i + 1].startswith("/etc")]
+        self.assertNotIn("/etc", etc_sources)
+        self.assertTrue(set(etc_sources) <= set(sandbox.ETC_ALLOWLIST))
+        for policy_dir in ("/etc/opencode", "/etc/claude-code", "/etc/codex"):
+            self.assertFalse(any(src.startswith(policy_dir) for src in etc_sources))
+        self.assertIn("/etc/ssl", etc_sources)
 
     def test_jail_hides_home_and_clears_environment(self):
         with mock.patch.object(sandbox, "bwrap_path", return_value="/usr/bin/bwrap"):
