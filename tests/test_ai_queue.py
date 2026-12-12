@@ -1,0 +1,174 @@
+"""Run with: HOME=$(mktemp -d) python -m unittest discover -s tests"""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+if not os.environ.get("HOME", "").startswith(tempfile.gettempdir()):
+    os.environ["HOME"] = tempfile.mkdtemp()
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from technews import agents, ai, config, storage  # noqa: E402
+
+
+class ResolveAgent(unittest.TestCase):
+    def resolve(self, ai_cfg, omarchy="", installed=()):
+        with mock.patch.object(agents, "get_omarchy_default", return_value=omarchy), \
+             mock.patch.object(agents, "is_installed", side_effect=lambda a: a in installed):
+            return agents.resolve_agent(config.normalize_ai(ai_cfg))
+
+    def test_follows_omarchy(self):
+        r = self.resolve({}, omarchy="codex", installed=("codex", "claude"))
+        self.assertEqual((r.agent_id, r.source), ("codex", "omarchy"))
+
+    def test_gemini_alias(self):
+        r = self.resolve({}, omarchy="agy", installed=("gemini",))
+        self.assertEqual(r.agent_id, "gemini")
+
+    def test_manual_override_wins(self):
+        r = self.resolve({"selection_mode": "manual", "manual_agent": "claude"},
+                         omarchy="codex", installed=("codex", "claude"))
+        self.assertEqual((r.agent_id, r.source), ("claude", "manual"))
+
+    def test_unsupported_default_falls_back(self):
+        r = self.resolve({}, omarchy="pi", installed=("ollama",))
+        self.assertEqual((r.agent_id, r.source), ("ollama", "fallback"))
+        self.assertIn("not supported", r.note)
+
+    def test_no_fallback_when_disabled(self):
+        r = self.resolve({"fallback_to_ollama": False}, omarchy="", installed=("ollama",))
+        self.assertEqual(r.agent_id, "")
+
+    def test_default_agent_called_without_arguments(self):
+        with mock.patch.object(agents, "which", return_value="/usr/bin/omarchy-default-agent"), \
+             mock.patch.object(agents.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="claude\n")
+            self.assertEqual(agents.get_omarchy_default(), "claude")
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/omarchy-default-agent"])
+
+    def test_default_agent_output_is_validated(self):
+        with mock.patch.object(agents, "which", return_value="/x"), \
+             mock.patch.object(agents.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="rm -rf /; <b>\n")
+            self.assertEqual(agents.get_omarchy_default(), "")
+
+
+class ParseSummaries(unittest.TestCase):
+    def test_fenced_json_with_chatter(self):
+        raw = 'Sure!\n```json\n{"summaries":[{"id":1,"summary":"A <img src=x> b"},{"id":9,"summary":"x"}]}\n```'
+        self.assertEqual(ai.parse_summaries(raw, {1, 2}), {1: "A b"})
+
+    def test_bare_list(self):
+        self.assertEqual(ai.parse_summaries('[{"id":"2","summary":"ok"}]', {2}), {2: "ok"})
+
+    def test_garbage(self):
+        self.assertEqual(ai.parse_summaries("no json here", {1}), {})
+
+
+class Queue(unittest.TestCase):
+    def setUp(self):
+        storage.DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if storage.DB_FILE.exists():
+            storage.DB_FILE.unlink()
+
+    def add(self, n, category="AI", queue=True):
+        for i in range(n):
+            storage.upsert_article({"url": f"https://e.com/{category}/{i}", "title": f"T{i}",
+                                    "summary": "s", "source": "S", "category": category,
+                                    "published": ""}, queue_ai=queue)
+
+    def test_batches_by_category(self):
+        self.add(5, "AI")
+        self.add(2, "LINUX")
+        batches = ai.make_batches(storage.pending_articles(100), 3)
+        self.assertEqual([(c, len(b)) for c, b in batches], [("AI", 3), ("AI", 2), ("LINUX", 2)])
+
+    def test_process_queue_one_task_per_batch(self):
+        self.add(4, "AI")
+        cfg = config.load_config()
+        cfg["ai"].update(enabled=True, batch_size=10, max_tasks_per_run=2)
+        config.save_config(cfg)
+
+        def fake_run(agent_id, prompt, ai_cfg):
+            items = json.loads(prompt.split("ITEMS:\n", 1)[1])
+            return json.dumps({"summaries": [{"id": it["id"], "summary": "sum"} for it in items[:3]]})
+
+        res = agents.Resolution("claude", "omarchy", "claude")
+        with mock.patch.object(agents, "resolve_agent", return_value=res), \
+             mock.patch.object(agents, "run_agent", side_effect=fake_run) as run:
+            stats = ai.process_queue(log=lambda *_: None)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(stats["summarized"], 3)
+        q = storage.queue_stats()
+        self.assertEqual((q["done"], q["pending"]), (3, 1))
+        self.assertEqual(q["last_task"]["status"], "partial")
+
+    def test_existing_articles_are_not_requeued(self):
+        self.add(1, queue=False)
+        self.add(1, queue=True)  # same URL: stays un-queued
+        self.assertEqual(storage.queue_stats()["pending"], 0)
+
+    def test_migrates_old_schema(self):
+        db = sqlite3.connect(storage.DB_FILE)
+        db.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT,"
+                   " summary TEXT, ai_summary TEXT, source TEXT, category TEXT, published TEXT,"
+                   " fetched_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        db.commit()
+        db.close()
+        self.assertEqual(storage.queue_stats()["pending"], 0)
+
+
+class Dates(unittest.TestCase):
+    def setUp(self):
+        storage.DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if storage.DB_FILE.exists():
+            storage.DB_FILE.unlink()
+
+    def test_normalize_formats(self):
+        n = storage.normalize_date
+        self.assertEqual(n("Wed, 25 Nov 2026 16:00:00 +0000"), "2026-11-25 16:00:00")
+        self.assertEqual(n("Fri, 11 Dec 2026 09:30:00 +0100"), "2026-12-11 08:30:00")
+        self.assertEqual(n("2026-12-10T12:00:00Z"), "2026-12-10 12:00:00")
+        self.assertEqual(n("garbage"), "")
+        self.assertEqual(n(""), "")
+
+    def test_future_date_is_clamped(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(storage.normalize_date("2030-01-01T00:00:00Z", now=now), "2026-12-12 12:00:00")
+
+    def test_sorted_newest_first_across_formats(self):
+        for url, published in [("a", "Wed, 25 Nov 2026 16:00:00 +0000"),
+                               ("b", "Fri, 11 Dec 2026 09:30:00 +0000"),
+                               ("c", "2026-12-01T08:00:00Z"),
+                               ("d", "Thu, 10 Dec 2026 23:00:00 GMT")]:
+            storage.upsert_article({"url": f"https://e.com/{url}", "title": url, "summary": "",
+                                    "source": "S", "category": "AI", "published": published})
+        self.assertEqual([a["title"] for a in storage.list_articles()], ["b", "d", "c", "a"])
+
+    def test_backfills_old_rows(self):
+        db = sqlite3.connect(storage.DB_FILE)
+        db.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT,"
+                   " summary TEXT, ai_summary TEXT, source TEXT, category TEXT, published TEXT,"
+                   " fetched_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        db.execute("INSERT INTO articles(url,title,published) VALUES('u','t','Wed, 25 Nov 2026 16:00:00 +0000')")
+        db.commit()
+        db.close()
+        self.assertEqual(storage.list_articles()[0]["published_at"], "2026-11-25 16:00:00")
+
+
+class ConfigMigration(unittest.TestCase):
+    def test_v1_ollama_config(self):
+        a = config.normalize_ai({"enabled": True, "provider": "ollama", "model": "llama3",
+                                 "endpoint": "http://127.0.0.1:11434/api/generate"})
+        self.assertEqual((a["selection_mode"], a["manual_agent"], a["ollama_model"]),
+                         ("manual", "ollama", "llama3"))
+        self.assertNotIn("provider", a)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "snax2.tech-news",
+  "name": "Tech News",
+  "version": "2.0.0",
+  "author": "SnaX",
+  "description": "Technology news reader with AI digests from the Omarchy default agent, a manual agent override, and a batched AI task queue",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Tech News",
+    "description": "Opens Tech News; right-click for AI agent settings",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

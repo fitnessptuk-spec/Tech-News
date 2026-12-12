@@ -1,0 +1,18 @@
+{
+  "refresh_minutes": 30,
+  "max_articles": 500,
+  "ai": {
+    "enabled": false,
+    "selection_mode": "follow_omarchy",
+    "manual_agent": "",
+    "fallback_to_ollama": true,
+    "ollama_endpoint": "http://127.0.0.1:11434/api/generate",
+    "ollama_model": "qwen2.5:3b",
+    "batch_size": 12,
+    "max_tasks_per_run": 3,
+    "task_timeout_seconds": 300,
+    "max_attempts": 3,
+    "language": "polski",
+    "queue_per_feed": 5
+  }
+}
